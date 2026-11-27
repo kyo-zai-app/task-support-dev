@@ -1,0 +1,182 @@
+export const APP = "jp.kadai-support";
+export const VERSION = "0.9.1";
+export const SCHEMA = 1;
+export const MAX_STEPS = 200;
+export const kinds = {none:"指定なし", pages:"ページ", problems:"問題番号", sheets:"枚数", text:"自由記述"};
+export const states = {active:"取り組む課題", waiting:"提出待ち", done:"完了"};
+export const presets = {
+  中学校:"国語 社会 数学 理科 音楽 美術 保健体育 技術・家庭 英語".split(" "),
+  高等学校:"国語 地理歴史 公民 数学 理科 保健体育 芸術 外国語 家庭 情報".split(" ")
+};
+export const commonBooks = {プリント:"sheets", ワーク:"pages", ドリル:"pages", 教科書:"pages", 問題集:"problems", レポート:"text"};
+export const copy = value => JSON.parse(JSON.stringify(value));
+export function uid() {
+  const a = new Uint8Array(16);
+  crypto.getRandomValues(a);
+  return Array.from(a,n => n.toString(16).padStart(2,"0")).join("");
+}
+export function initialPrefs() {
+  return {mode:"auto",order:[],subjects:[],firstDay:null,lastExport:null,exportDay:null,snoozeUntil:null,dirty:false};
+}
+export const today = (d=new Date()) => [String(d.getFullYear()).padStart(4,"0"),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");
+const dayValue = day => Date.parse(day+"T00:00:00Z");
+export function isDay(d) {
+  return typeof d==="string" && /^\d{4}-\d\d-\d\d$/.test(d) && d>="0001-01-01" &&
+    Number.isFinite(dayValue(d)) && new Date(dayValue(d)).toISOString().slice(0,10)===d;
+}
+export function plus(day,n) { return new Date(dayValue(day)+n*86400000).toISOString().slice(0,10); }
+export function days(a,b) { return Math.round((dayValue(b)-dayValue(a))/86400000); }
+export function monthsBefore(day,n) {
+  const d=new Date(dayValue(day)), original=d.getUTCDate();
+  d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth()-n+1,0);
+  d.setUTCDate(Math.min(original,d.getUTCDate())); return d.toISOString().slice(0,10);
+}
+export function dateText(day,year=false) {
+  const [y,m,d]=day.split("-").map(Number);
+  return (year?y+"年":"")+m+"月"+d+"日（"+"日月火水木金土"[new Date(dayValue(day)).getUTCDay()]+"）";
+}
+export const late=(t,day=today())=>t.state!=="done" && t.due<day;
+export function reminder(p,count,day=today()) {
+  if(!count || !p.firstDay || (p.snoozeUntil && day<p.snoozeUntil)) return false;
+  return p.exportDay ? p.dirty && days(p.exportDay,day)>=30 : days(p.firstDay,day)>=30;
+}
+export function ensure(ok,msg) { if(!ok) throw new Error(msg); }
+export function newSubject(name) { return {id:uid(),name,visible:true,removed:false,books:[]}; }
+export function newBook(name,kind="none",generate=false) { return {id:uid(),name,visible:true,removed:false,kind,generate}; }
+export const visible=m=>m.visible && !m.removed;
+export const generatable=k=>["pages","problems","sheets"].includes(k);
+export function addMaster(list,entry,skip=false) {
+  const name=entry.name.trim();
+  ensure(name.length>0 && name.length<=100,"名前を1〜100文字で入力してください。");
+  const same=list.find(x=>!x.removed && x.name===name);
+  if(same && skip) return false;
+  ensure(!same,same && !same.visible?"同じ名前が非表示です。設定で再表示できます。":"同じ名前が登録されています。");
+  list.push({...entry,name}); return true;
+}
+const cmp=(a,b)=>a<b?-1:a>b?1:0;
+export const deadlineOrder=(a,b)=>cmp(a.due,b.due)||cmp(a.createdAt,b.createdAt)||cmp(a.id,b.id);
+export function ordered(tasks,p) {
+  if(p.mode==="auto") return tasks.slice().sort(deadlineOrder);
+  const byId=new Map(tasks.map(t=>[t.id,t]));
+  return p.order.map(id=>byId.get(id)).filter(Boolean);
+}
+// Moving across one existing deadline changes the inversion score by exactly one.
+export function insertionIndex(list,due) {
+  if(!list.length) return 0;
+  let score=list.slice(1).filter(t=>t.due<=due).length;
+  let bestScore=score, position=1;
+  for(let i=1;i<list.length;i++) {
+    score+=list[i].due>due?1:-1;
+    if(score<bestScore) { bestScore=score; position=i+1; }
+  }
+  return position;
+}
+export function insertActive(p,active,t,first=false) {
+  const list=ordered(active.filter(x=>x.id!==t.id),p);
+  if(first) p.mode="manual";
+  if(p.mode==="manual") {
+    list.splice(first?0:insertionIndex(list,t.due),0,t); p.order=list.map(x=>x.id);
+  }
+}
+export function move(list,from,to) {
+  const next=list.slice();
+  if(from<0 || to<0 || from>=list.length || to>=list.length) return next;
+  next.splice(to,0,next.splice(from,1)[0]); return next;
+}
+export function blankTask(now=new Date()) {
+  const stamp=now.toISOString();
+  return {id:uid(),subjectId:"",subjectName:"",bookId:null,bookName:"",detail:"",range:{kind:"none"},
+    due:"",createdDay:today(now),createdAt:stamp,updatedAt:stamp,previousDue:null,state:"active",
+    completedAt:null,completedDay:null,planned:false,consult:false,consultNote:"",lastConsult:"",memo:"",steps:[]};
+}
+export const taskName=t=>[t.bookName,t.detail].filter(Boolean).join(" ");
+export const newStep=(label="",key=null)=>({id:uid(),label,key,checked:false});
+export function duplicate(t,now=new Date()) {
+  return {...blankTask(now),subjectId:t.subjectId,subjectName:t.subjectName,bookId:t.bookId,bookName:t.bookName,
+    detail:t.detail,range:copy(t.range),steps:t.steps.map(s=>newStep(s.label,s.key)),memo:t.memo,planned:t.planned};
+}
+function integer(v) {
+  const s=String(v).normalize("NFKC").trim();
+  ensure(/^[0-9]{1,5}$/.test(s) && Number(s)>0,"1〜99999の整数を入力してください。");
+  return Number(s);
+}
+function interval(a,b) {
+  ensure(b>=a,"終了は開始と同じか、それより大きい数にしてください。");
+}
+const PROBLEM_LIMIT=1200;
+// A one-digit item needs at least one separator before the next item.
+const FORMATTED_LIMIT=PROBLEM_LIMIT+Math.floor((PROBLEM_LIMIT-1)/2);
+function problemSegments(raw) {
+  const input=String(raw||"");
+  const limitMessage="問題番号は、区切りの「, 」を1文字として1200文字以内で入力してください。";
+  ensure(input.length<=FORMATTED_LIMIT,limitMessage);
+  const text=input.normalize("NFKC").trim();
+  ensure(text.length,"問題番号を入力してください（例：1, 3-5）。");
+  ensure(text.length<=FORMATTED_LIMIT && text.replace(/, /g,",").length<=PROBLEM_LIMIT,limitMessage);
+  return text.split(/[,、，\s]+/).map(part=>{
+    const m=/^(\d+)(?:[-〜~–](\d+))?$/.exec(part);
+    ensure(m,"問題番号は「1, 3-5」のように入力してください。");
+    const a=integer(m[1]), b=integer(m[2]||m[1]); interval(a,b); return [a,b];
+  });
+}
+export function cleanRange(r) {
+  ensure(r && Object.prototype.hasOwnProperty.call(kinds,r.kind),"範囲の種類を選んでください。");
+  switch(r.kind) {
+    case "pages": { const start=integer(r.start),end=integer(r.end); interval(start,end); return {kind:r.kind,start,end}; }
+    case "sheets": return {kind:r.kind,count:integer(r.count)};
+    case "problems": {
+      const segments=problemSegments(r.numbers);
+      return {kind:r.kind,numbers:segments.map(([a,b])=>a===b?String(a):a+"-"+b).join(", "),page:r.page==null||r.page===""?null:integer(r.page)};
+    }
+    case "text": { const text=String(r.text||"").trim(); ensure(text && text.length<=500,"範囲を1〜500文字で入力してください。");return {kind:r.kind,text}; }
+    default:return {kind:"none"};
+  }
+}
+export function rangeText(r) {
+  switch(r.kind) {
+    case "pages":return r.start===r.end?"p. "+r.start:"p. "+r.start+" 〜 "+r.end;
+    case "problems":return (r.page?"p. "+r.page+" ／ ":"")+"問 "+r.numbers;
+    case "sheets":return r.count+"枚"; case "text":return r.text; default:return "";
+  }
+}
+export function generateSteps(range,existing) {
+  const r=cleanRange(range), specs=new Map();
+  function add(key,label) {specs.set(key,label);ensure(specs.size<=MAX_STEPS,"一度に作れる下位項目は200件までです。");}
+  function series(a,b,prefix,format) {
+    ensure(b-a+1<=MAX_STEPS,"一度に作れる下位項目は200件までです。");
+    for(let i=a;i<=b;i++) add(prefix+i,format(i));
+  }
+  if(r.kind==="pages") series(r.start,r.end,"p:",i=>"p. "+i);
+  if(r.kind==="sheets") series(1,r.count,"s:",i=>i+"枚目");
+  if(r.kind==="problems") for(const [a,b] of problemSegments(r.numbers)) series(a,b,"q:"+(r.page||"")+":",i=>(r.page?"p. "+r.page+" ":"")+"問"+i);
+  const old=new Map(existing.filter(s=>s.key).map(s=>[s.key,s]));
+  const result=Array.from(specs,([key,label])=>old.get(key)||newStep(label,key)).concat(existing.filter(s=>!s.key));
+  ensure(result.length<=MAX_STEPS,"下位項目は合計200件までです。"); return result;
+}
+export function resolveConsult(t) {
+  if(t.consultNote.trim()) t.lastConsult=t.consultNote;
+  t.consult=false; t.consultNote="";
+}
+export function transition(t,target,p,active,now=new Date()) {
+  ensure(Object.hasOwn ? Object.hasOwn(states,target) : Object.prototype.hasOwnProperty.call(states,target),"状態を確認してください。");
+  ensure(t.state!==target,"すでに同じ状態です。");
+  if(t.state==="active") p.order=p.order.filter(id=>id!==t.id);
+  t.state=target; t.updatedAt=now.toISOString();
+  if(target==="active") insertActive(p,active,t);
+  if(target==="done") { t.completedAt=t.updatedAt; t.completedDay=today(now); resolveConsult(t); }
+}
+export function confirmation(t,target) {
+  const parts=[], rest=t.steps.filter(s=>!s.checked).length;
+  if(target!=="active" && rest) parts.push("未チェックの下位項目が"+rest+"件あります。現在のチェックはそのまま残ります。");
+  if(target==="done" && t.consult) parts.push("相談事項が残っています。完了すると相談一覧から外れます。相談内容は履歴に残ります。");
+  return parts.join("\n");
+}
+export function band(t,start) {
+  const end=plus(start,6);
+  if(t.createdDay>t.due || t.due<start || t.createdDay>end) return null;
+  return {from:Math.max(0,days(start,t.createdDay)),to:Math.min(6,days(start,t.due)),continues:t.due>end};
+}
+export function makeBackup(p,tasks,stamp=new Date().toISOString()) {
+  return {app:APP,schema:SCHEMA,version:VERSION,exportedAt:stamp,data:{prefs:p,tasks}};
+}
+
