@@ -1,0 +1,413 @@
+import {VERSION,copy,today,plus,monthsBefore,newSubject,addMaster,blankTask,duplicate,cleanRange,isDay,insertActive,ordered,move,transition,confirmation,resolveConsult,makeBackup} from "./model.js";
+import {openStore,Conflict} from "./storage.js";
+import {validateBackup} from "./validation.js";
+import {esc,att,icon,btn,ask,choice,confirmAction,download} from "./ui.js";
+import {home,detail,calendar,archive} from "./screens.js";
+import {makeEditor,editorView,editAction,regenerate,fieldInput} from "./editor.js";
+import {settings,masterDialog} from "./settings.js";
+const $=sel=>document.querySelector(sel),main=$("#main"),message=$("#error");
+const s={view:"home",id:"",origin:"home",returnTo:"home",panel:"",rest:false,moreSteps:"",week:0,overdue:false,showDone:false,
+  settingsTab:"masters",expanded:"",cutoff:"6",clean:null,restore:null,filter:{query:"",subject:"",period:"",from:"",until:""},cursors:[null]};
+let store,data,editor=null,pending=null,undo=null,busy=false,locked=false,run=0,toastTimer,timerDay=today(),importSeq=0;
+const saveStatus=text=>{$("#save").textContent=text;};
+function error(text,buttons=""){message.innerHTML=`<div class="notice"><p>${esc(text)}</p>${buttons}</div>`;message.hidden=false;}
+function clearError(){message.hidden=true;message.textContent="";}
+function toast(text,withUndo=false){
+  clearTimeout(toastTimer);const t=$("#toast");t.innerHTML=esc(text)+(withUndo?btn("undo","元に戻す"):"");t.hidden=false;
+  toastTimer=setTimeout(()=>{t.hidden=true;undo=null;},withUndo?30000:6500);
+}
+function errorUI(e){
+  if(pending){const conflict=e instanceof Conflict;
+    saveStatus("未保存");error(conflict?e.message:"保存できませんでした。変更内容は画面に保持しています。空き容量などを確認して再試行できます。",
+      (conflict?"":btn("retry","再試行"))+btn("rescue","未保存分を書き出す")+btn("reloadData","最新の内容を読み直す"));return;}
+  error(e.message||"操作を完了できませんでした。",btn("closeError","閉じる"));
+}
+function notice(text,unusable){if(unusable){locked=true;saveStatus("読み直しが必要");}error(text,btn("rescue","入力内容を書き出す")+btn("reopen","再読込"));}
+function currentTask(id){return data.task&&data.task.id===id?data.task:[...(data.active||[]),...(data.waiting||[]),...(data.rows||[]),...(data.overdue||[]),...(data.items||[])].find(t=>t.id===id);}
+function bookmark(){
+  const el=document.activeElement;if(!main.contains(el))return null;
+  const attrs=["data-act","data-id","data-v","data-field","data-step-label","id","name"].filter(k=>el.hasAttribute(k));
+  return attrs.length?{selector:el.tagName+attrs.map(k=>"["+k+"="+JSON.stringify(el.getAttribute(k))+"]").join(""),at:typeof el.selectionStart==="number"?el.selectionStart:null}:null;
+}
+function paint(keep=true){
+  if(!data)return;
+  const focus=keep?bookmark():null;
+  switch(s.view) {
+    case "home":main.innerHTML=home(s,data);break;
+    case "calendar":main.innerHTML=calendar(s,data);break;
+    case "history":main.innerHTML=archive(s,data);break;
+    case "settings":main.innerHTML=settings(s,data);break;
+    case "task":main.innerHTML=data.task?detail(s,data.task):"<h1>課題が見つかりません</h1>"+btn("back","戻る");break;
+    case "edit":main.innerHTML=editorView(editor,data.prefs);break;
+  }
+  $("#fab").hidden=!["home","calendar"].includes(s.view);
+  const parent=["task","edit"].includes(s.view)?s.origin:s.view;
+  document.querySelectorAll("nav [data-act=nav]").forEach(b=>{if(b.dataset.v===parent)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");});
+  $("#more").classList.toggle("current",["settings","history"].includes(parent));
+  document.title=(main.querySelector("h1")||main).textContent.slice(0,70)+" | 課題サポート";
+  if(focus){const el=main.querySelector(focus.selector);if(el){el.focus({preventScroll:true});if(focus.at!==null&&el.setSelectionRange)try{el.setSelectionRange(focus.at,focus.at);}catch{}}}
+  main.dataset.screen=s.view;
+  if(editor && editor.dirty && !pending && !locked)saveStatus("編集中（未保存）");
+}
+function historyFilter(){
+  const f=s.filter, day=today();
+  return {query:f.query,subject:f.subject,from:f.period==="range"?f.from:f.period?plus(day,1-Number(f.period)):"",until:f.period==="range"?f.until:f.period?day:"",cursor:s.cursors[s.cursors.length-1]};
+}
+async function load(focus=false){
+  const token=++run;let next;
+  switch(s.view){
+    case "settings":next=await store.stats();break;
+    case "calendar":next=await store.calendar(plus(today(),s.week*7),s.showDone);break;
+    case "history":next=await store.archive(historyFilter());break;
+    case "task":next=await store.task(s.id);break;
+    case "edit":next=editor.original?await store.task(editor.original.id):await store.home();break;
+    default:next=await store.home();
+  }
+  if(token!==run)return;
+  data=next;paint(!focus);if(focus){main.focus({preventScroll:true});window.scrollTo(0,0);}
+  if(!pending&&!locked)saveStatus(editor&&editor.dirty?"編集中（未保存）":"保存済み");
+}
+function closeMenu(focus=false){$("#menu").hidden=true;$("#more").setAttribute("aria-expanded","false");if(focus)$("#more").focus();}
+async function mayLeave(){
+  if(pending||locked)return false;
+  if(editor&&editor.dirty)return confirmAction("入力を破棄しますか？","確定していない課題の入力内容が消えます。","破棄する",true);
+  return true;
+}
+async function navigate(view,id="",force=false) {
+  if(!force&&!await mayLeave())return;
+  if(!["task","edit"].includes(view))s.origin=view;
+  s.view=view;s.id=id;if(view!=="edit")editor=null;
+  if(view!=="settings"){importSeq++;s.clean=null;s.restore=null;}
+  closeMenu();clearError();await load(true);
+}
+async function save(change,after,expected=data.rev){
+  if(pending||busy||locked)return;
+  pending={expected,change:change.replace?{replace:change.replace}:copy(change),after};
+  await tryWrite();
+}
+async function tryWrite(){
+  if(!pending||busy||locked)return;
+  const op=pending;busy=true;saveStatus("保存中…");clearError();const n=++run;
+  let rev;
+  try{rev=await store.write(op.expected,op.change);}
+  catch(e){busy=false;errorUI(e);return;}
+  pending=null;undo=null;$("#toast").hidden=true;busy=false;
+  if(n!==run)return;
+  if(data)data.rev=rev;
+  try{if(op.after)await op.after(rev);else await load();}
+  catch(e){saveStatus("保存済み");error("保存は完了しました。画面を読み直してください。",btn("reloadData","読み直す"));return;}
+}
+async function beginEdit(source=null,clone=false){
+  if(!await mayLeave())return;
+  const previous=s.view;
+  if(!["task","edit"].includes(previous))s.origin=previous;
+  s.returnTo=previous==="task"?"task":s.origin;s.returnId=source?source.id:"";
+  editor=makeEditor(source?(clone?duplicate(source):copy(source)):blankTask(),source&&!clone?copy(source):null);
+  s.view="edit";s.id=editor.task.id;
+  // Bind a draft to the revision of its source. Never adopt a newer revision while retaining older fields.
+  const previousRev=data.rev;const fresh=await store.home();
+  if(previousRev!==fresh.rev){s.view=previous;editor=null;await load();throw new Conflict();}
+  data=fresh;clearError();paint(false);main.focus({preventScroll:true});window.scrollTo(0,0);
+}
+function invalid(zone,text){
+  editor.error=text;editor.invalid=zone;paint(false);
+  const block=main.querySelector("[data-zone="+zone+"]");if(block){block.scrollIntoView({block:"center"});(block.querySelector("input,button,select")||block).focus({preventScroll:true});}
+}
+async function submit(first){
+  const e=editor,t=copy(e.task),p=copy(data.prefs),old=e.original;
+  if(!t.subjectId)return invalid("subject","教科を選んでください。");
+  t.bookName=t.bookName.trim();t.detail=t.detail.trim();if(!t.bookName)return invalid("book","教材を選ぶか、課題名を入力してください。");
+  try{t.range=cleanRange(t.range);}catch(err){return invalid("range",err.message);}
+  if(e.auto&&JSON.stringify(t.range)!==e.rangeStamp){
+    try{if(!await regenerate(e))return; t.steps=copy(e.task.steps);paint();}catch(err){return invalid("steps",err.message);}
+  }
+  t.steps.forEach(x=>{x.label=x.label.trim();});if(t.steps.some(x=>!x.label))return invalid("steps","空の下位項目に名前を入力するか、項目を削除してください。");
+  if(!isDay(t.due))return invalid("due","提出期限を選んでください。");
+  if(t.due<today()&&(!old||old.due!==t.due)&&!await confirmAction("過去の期限で保存しますか？","提出期限は "+t.due+" です。","この期限で保存"))return;
+  const stamp=new Date().toISOString();
+  if(!old){t.createdDay=today();t.createdAt=stamp;insertActive(p,data.active,t,first);if(!p.firstDay)p.firstDay=t.createdDay;}
+  else{
+    if(t.due!==old.due)t.previousDue={day:old.due,at:stamp};
+    if(t.state!=="active" && t.steps.some(x=>!old.steps.some(y=>y.id===x.id))){
+      const a=await ask("新しい下位項目が加わります","<p>この課題を取り組む課題に戻しますか？</p>",[choice("stay","今の状態を保つ"),choice("active","取り組む課題に戻す","primary")]);
+      if(a.answer==="cancel")return;if(a.answer==="active")transition(t,"active",p,data.active);
+    }
+  }
+  t.updatedAt=stamp;
+  await save({put:[t],prefs:p},async()=>{editor=null;await navigate(old?"task":s.origin,old?t.id:"",true);toast(old?"変更を保存しました":"課題を登録しました");});
+}
+async function changeState(id,target){
+  const prev=currentTask(id);if(!prev)return;
+  const expected=data.rev,oldPrefs=copy(data.prefs),p=copy(oldPrefs),t=copy(prev);
+  const label=target==="active"?"取り組む課題に戻す":target==="waiting"?"提出待ちにする":t.state==="waiting"?"提出した":"完了にする";
+  const why=confirmation(t,target);
+  if(why&&!await confirmAction(label+"前に確認",why,label))return;
+  // Some screens deliberately do not load all active tasks. Re-read the rank input at the same revision.
+  let active=data.active;
+  if(!active){const snap=await store.home();if(snap.rev!==expected)throw new Conflict();active=snap.active;}
+  transition(t,target,p,active);
+  await save({put:[t],prefs:p},async rev=>{
+    if(s.view==="task")await navigate(s.origin,"",true);else await load();
+    undo={rev,task:copy(prev),mode:oldPrefs.mode,order:oldPrefs.order};
+    toast(target==="done"?"完了として記録しました":target==="waiting"?"提出待ちにしました":"取り組む課題に戻しました",true);
+  },expected);
+}
+async function undoState(){
+  if(!undo)return;const u=undo;
+  if(u.rev!==data.rev){undo=null;throw new Conflict();}
+  const p=copy(data.prefs);p.mode=u.mode;p.order=u.order;
+  await save({put:[u.task],prefs:p},async()=>{await load();toast("元に戻しました");},u.rev);
+}
+async function editNote(id,type){
+  const prev=currentTask(id),t=copy(prev),expected=data.rev;
+  const consult=type==="consult",key=consult?"consultNote":"memo",max=consult?2000:8000;
+  const heading=consult?"相談":t.memo?"メモを編集":"メモを追加";
+  const txt=consult?"相談したい内容を自分用に記録します。相手には送信されません。":"URLはそのまま、名前付きリンクは [名前](https://…) と書けます。";
+  const res=await ask(heading,`<p>${txt}</p><label>${consult?"相談内容（任意）":"補足・メモ"}<textarea name="note" rows="5" maxlength="${max}" autofocus>${esc(t[key])}</textarea></label>`,[choice("ok",consult&&!t.consult?"相談に追加":"保存","primary")]);
+  if(res.answer==="cancel")return;
+  t[key]=String(res.data.get("note"));if(consult)t.consult=true;t.updatedAt=new Date().toISOString();
+  await save({put:[t]},null,expected);
+}
+async function masterAction(a,v,id){
+  const expected=data.rev;
+  if(a==="quickSubject"){
+    const res=await ask("教科を追加",'<label>教科名<input name="name" required maxlength="100" autofocus></label>',[choice("ok","追加","primary")]);
+    if(res.answer==="cancel")return;
+    const p=copy(data.prefs),m=newSubject(String(res.data.get("name")).trim());addMaster(p.subjects,m);
+    await save({prefs:p},async rev=>{data.prefs=p;data.rev=rev;await editAction("subject",m.id,"",editor,p);paint();});return;
+  }
+  const p=await masterDialog(a,v,id,data.prefs);if(p)await save({prefs:p},null,expected);
+}
+function stampName(at){const d=new Date(at);return today(d).replace(/-/g,"")+"_"+[d.getHours(),d.getMinutes(),d.getSeconds()].map(n=>String(n).padStart(2,"0")).join("");}
+async function exportAll(){
+  const snapshot=await store.all();if(snapshot.rev!==data.rev)throw new Conflict();
+  const at=new Date().toISOString(),p=copy(snapshot.prefs);
+  p.lastExport=at;p.exportDay=today();p.snoozeUntil=null;p.dirty=false;
+  const file=makeBackup(p,snapshot.tasks,at);validateBackup(file);download(file,"task_support_backup_"+stampName(at)+".json");
+  await save({prefs:p,metaOnly:true},async rev=>{
+    if(s.restore&&s.restore.rev===snapshot.rev)s.restore.rev=rev;
+    if(s.clean&&s.clean.rev===snapshot.rev)s.clean.rev=rev;
+    await load();toast("書出しを開始しました。保存先のファイルを確認してください。");
+  },snapshot.rev);
+}
+async function rescue(){
+  const op=pending;let full;
+  if(op){
+    try{
+      const base=await store.all();
+      if(base.rev===op.expected){
+        const c=op.change;
+        if(c.replace)full=c.replace;
+        else{
+          const tasks=new Map(base.tasks.map(t=>[t.id,t]));
+          for(const id of c.remove||[])tasks.delete(id);
+          for(const t of c.put||[])tasks.set(t.id,t);
+          if(c.cleanup)for(const [id,t] of tasks)if(t.state==="done"&&(!c.cleanup.cutoff||t.completedDay<=c.cleanup.cutoff))tasks.delete(id);
+          const p=copy(c.prefs||base.prefs);p.dirty=true;full=makeBackup(p,Array.from(tasks.values()));
+        }
+        validateBackup(full);
+      }
+    }catch{full=null;}
+  }
+  const now=new Date().toISOString();
+  download(full||{type:"kadai-support-draft",at:now,draft:editor?editor.task:null,proposed:op?op.change:null},
+    (full?"task_support_rescue_":"task_support_draft_")+stampName(now)+".json");
+  toast(full?"未保存分を含む復元用ファイルを書き出しました":"入力の控えを書き出しました。内容を見て再入力できます。");
+}
+async function readFile(file){
+  if(!file)return;
+  const rev=data.rev,request=++importSeq;s.restore=null;paint();
+  if(file.size>128*1024*1024 && !await confirmAction("大きなファイルを読み込みますか？","128 MiBを超えています。読み込みに時間と空きメモリを使います。","読み込む"))return;
+  let obj;try{obj=JSON.parse(await file.text());}catch{throw new Error("JSONファイルを読み取れませんでした。");}
+  if(request!==importSeq || s.view!=="settings" || s.settingsTab!=="data")return;
+  validateBackup(obj);if(data.rev!==rev)throw new Conflict();
+  s.restore={rev,file:obj};s.clean=null;paint();$(".review").scrollIntoView({block:"center"});
+}
+async function cleanupPreview(){
+  const cutoff=s.cutoff==="all"?null:monthsBefore(today(),Number(s.cutoff)),r=await store.cleanupPreview(cutoff);
+  if(r.rev!==data.rev)throw new Conflict();s.clean={rev:r.rev,count:r.count,cutoff,day:today()};s.restore=null;paint();
+}
+async function sortTo(group,id,to){
+  const p=copy(data.prefs);let ids;
+  if(group==="tasks"){
+    ids=ordered(data.active,p).map(t=>t.id);
+    if(to<0||to>=ids.length||ids.indexOf(id)===to)return;
+    p.mode="manual";p.order=move(ids,ids.indexOf(id),to);
+  }else{
+    const list=group==="subjects"?p.subjects:p.subjects.find(x=>x.id===group).books;
+    const shown=list.filter(x=>!x.removed);ids=shown.map(x=>x.id);
+    if(to<0||to>=ids.length||ids.indexOf(id)===to)return;
+    const sorted=move(shown,ids.indexOf(id),to).concat(list.filter(x=>x.removed));
+    if(group==="subjects")p.subjects=sorted;else p.subjects.find(x=>x.id===group).books=sorted;
+  }
+  await save({prefs:p},async()=>{await load();toast((to+1)+"番目に移動しました");});
+}
+function sortIds(group){return group==="tasks"?ordered(data.active,data.prefs).map(t=>t.id):(group==="subjects"?data.prefs.subjects:data.prefs.subjects.find(x=>x.id===group).books).filter(x=>!x.removed).map(x=>x.id);}
+async function position(id,group){
+  const ids=sortIds(group),i=ids.indexOf(id);
+  const r=await ask("順番を変更",`<label>移動先（1〜${ids.length}番目）<input name="n" type="number" min="1" max="${ids.length}" value="${i+1}" required autofocus></label>`,[choice("ok","移動","primary")]);
+  if(r.answer==="ok")await sortTo(group,id,Number(r.data.get("n"))-1);
+}
+async function act(a,id,v,el){
+  if(busy)return;
+  if(a==="rescue")return rescue();
+  if(a==="reopen"){if(!editor||!editor.dirty||await confirmAction("再読込しますか？","確定していない入力は破棄されます。","再読込"))location.reload();return;}
+  if(a==="retry")return tryWrite();
+  if(a==="reloadData"){
+    if((pending||editor)&&!await confirmAction("最新の内容を読み直しますか？","この画面の未保存の変更を破棄します。必要なら先に書き出してください。","読み直す"))return;
+    pending=null;undo=null;s.restore=null;s.clean=null;await navigate(s.view==="edit"?"home":s.view,s.id,true);return;
+  }
+  if(a==="closeError"){clearError();return;}
+  if(locked||pending||!data)return;
+  if(a==="menu"){const m=$("#menu");m.hidden=!m.hidden;$("#more").setAttribute("aria-expanded",String(!m.hidden));return;}
+  if(a==="nav"){await navigate(v);return;}
+  if(a==="back"){await navigate(s.view==="edit"?s.returnTo:s.origin,s.view==="edit"?s.returnId:"");return;}
+  if(a==="detail"){if(s.view!=="task")s.origin=s.view;await navigate("task",id);return;}
+  if(a==="add"||a==="edit"||a==="duplicate"){await beginEdit(a==="add"?null:currentTask(id),a==="duplicate");return;}
+  if(a==="submit")return submit(v==="first");
+  if(["quickSubject","newMaster","masterEdit","bulkBooks","preset"].includes(a))return masterAction(a,v,id);
+  if(a==="deleteTask"){
+    if(!await confirmAction("この課題を削除しますか？","課題と下位項目・メモ・相談記録を削除します。","削除する",true))return;
+    const p=copy(data.prefs);p.order=p.order.filter(x=>x!==id);
+    return save({remove:[id],prefs:p},()=>navigate(s.origin,"",true));
+  }
+  if(s.view==="edit"&&await editAction(a,v,id,editor,data.prefs)){paint();return;}
+  if(a==="step"){const t=copy(currentTask(id)),step=t.steps.find(x=>x.id===v);step.checked=el.checked;t.updatedAt=new Date().toISOString();return save({put:[t]});}
+  if(a==="state")return changeState(id,v);
+  if(a==="undo")return undoState();
+  if(a==="consult"||a==="memo")return editNote(id,a);
+  if(a==="resolve"){const t=copy(currentTask(id));resolveConsult(t);t.updatedAt=new Date().toISOString();return save({put:[t]});}
+  if(a==="panel"){s.panel=s.panel===v?"":v;paint();return;}
+  if(a==="rest"){s.rest=!s.rest;paint();return;}
+  if(a==="moreSteps"){s.moreSteps=s.moreSteps===id?"":id;paint();return;}
+  if(a==="position")return position(id,v);
+  if(a==="auto"){const p=copy(data.prefs);p.mode="auto";p.order=[];return save({prefs:p});}
+  if(a==="week"){s.week=Number(v)?s.week+Number(v):0;return load();}
+  if(a==="overdue"){s.overdue=!s.overdue;paint();return;}
+  if(a==="doneCalendar"){s.showDone=el.checked;return load();}
+  if(a==="page"){if(v==="next"&&data.cursor)s.cursors.push(data.cursor);else if(v==="prev"&&s.cursors.length>1)s.cursors.pop();return load(true);}
+  if(a==="data"){s.settingsTab="data";return navigate("settings");}
+  if(a==="settingsTab"){importSeq++;s.settingsTab=v;s.clean=null;s.restore=null;paint();return;}
+  if(a==="expandSubject"){s.expanded=s.expanded===id?"":id;paint();return;}
+  if(a==="snooze"){const p=copy(data.prefs);p.snoozeUntil=plus(today(),30);return save({prefs:p,metaOnly:true});}
+  if(a==="export")return exportAll();
+  if(a==="restoreCancel"||a==="cleanupCancel"){importSeq++;s.restore=null;s.clean=null;paint();return;}
+  if(a==="restoreApply"&&s.restore){
+    if(!await confirmAction("全データを置き換えますか？","現在の課題・進捗・教科教材設定を、確認したファイルの内容で置き換えます。","置き換える",true))return;
+    return save({replace:s.restore.file},async()=>{s.restore=null;s.cursors=[null];await load();toast("復元しました");},s.restore.rev);
+  }
+  if(a==="cleanup"){importSeq++;return cleanupPreview();}
+  if(a==="cleanupApply"&&s.clean){
+    const c=s.clean;
+    if(!await confirmAction("完了済み課題を削除しますか？",c.count+"件の削除を確定します。元に戻すには削除前のバックアップが必要です。","削除する",true))return;
+    return save({cleanup:c},async()=>{s.clean=null;s.cursors=[null];await load();toast(c.count+"件を削除しました");},c.rev);
+  }
+  if(a==="persist"){
+    const result=navigator.storage&&navigator.storage.persist?await navigator.storage.persist().catch(()=>false):false;
+    toast(result?"永続保存が許可されました":"永続保存は許可されませんでした。引き続き利用できます。");return;
+  }
+  if(a==="version"){await ask("更新情報",`<h3>v${VERSION}　正式版候補</h3><p>課題の順位、7日間のカレンダー、端末内保存、バックアップと復元に対応しました。</p>`,[]);}
+}
+function report(e){
+  if(e instanceof Conflict&&!pending){error(e.message,btn("rescue","入力の控えを書き出す")+btn("reloadData","最新の内容を読み直す"));return;}
+  errorUI(e);
+}
+let dispatching=false;
+async function dispatch(a,id,v,el){
+  if(dispatching)return;dispatching=true;
+  try{await act(a,id,v,el);}catch(e){report(e);}finally{dispatching=false;}
+}
+let drag=null,suppressClick=0;
+function unmark(){main.querySelectorAll(".drop-target").forEach(x=>x.classList.remove("drop-target"));}
+document.addEventListener("pointerdown",e=>{
+  const h=e.target.closest(".handle");if(!h||e.button!==0||busy||pending||locked)return;
+  drag={h,id:h.dataset.id,group:h.dataset.v,x:e.clientX,y:e.clientY,pid:e.pointerId,moved:false,target:null};
+  h.setPointerCapture(e.pointerId);
+});
+document.addEventListener("pointermove",e=>{
+  if(!drag||e.pointerId!==drag.pid)return;
+  if(!drag.moved&&Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<6)return;
+  drag.moved=true;drag.h.classList.add("dragging");e.preventDefault();
+  if(e.clientY<80)window.scrollBy(0,-16);else if(e.clientY>innerHeight-90)window.scrollBy(0,16);
+  const hit=document.elementFromPoint(e.clientX,e.clientY),row=hit&&hit.closest("[data-row]");
+  unmark();drag.target=row&&row.dataset.group===drag.group?row.dataset.row:null;
+  if(drag.target&&drag.target!==drag.id)row.classList.add("drop-target");
+},{passive:false});
+function stopDrag(e,cancel=false){
+  if(!drag||e.pointerId!==drag.pid)return;
+  const d=drag;drag=null;unmark();d.h.classList.remove("dragging");
+  if(d.moved){suppressClick=Date.now()+450;if(!cancel&&d.target&&d.target!==d.id)sortTo(d.group,d.id,sortIds(d.group).indexOf(d.target)).catch(report);}
+}
+document.addEventListener("pointerup",e=>stopDrag(e));document.addEventListener("pointercancel",e=>stopDrag(e,true));
+// Native controls must not accept a second edit while the preceding commit is unresolved.
+for(const type of ["click","beforeinput","keydown"]){
+  document.addEventListener(type,e=>{
+    if((busy||pending||locked) && !e.target.closest("#error,dialog") && e.key!=="Tab"){
+      if(e.cancelable)e.preventDefault(); e.stopImmediatePropagation();
+    }
+  },true);
+}
+document.addEventListener("click",e=>{
+  if(!e.target.closest(".more-wrap"))closeMenu();
+  const b=e.target.closest("[data-act]");
+  if(!b){
+    const card=e.target.closest("[data-card]");
+    if(card&&!e.target.closest("label,button,input,a")&&!String(window.getSelection()))dispatch("detail",card.dataset.card,"",card);
+    return;
+  }
+  if(b.tagName==="INPUT"||b.closest("dialog"))return;
+  if(b.classList.contains("handle")&&Date.now()<suppressClick)return;
+  dispatch(b.dataset.act,b.dataset.id,b.dataset.v,b);
+});
+document.addEventListener("keydown",e=>{
+  if(e.key==="Escape"&&!$("#menu").hidden){closeMenu(true);return;}
+  if(e.target===$("#more")&&e.key==="ArrowDown"){e.preventDefault();$("#menu").hidden=false;$("#more").setAttribute("aria-expanded","true");$("#menu button").focus();return;}
+  const h=e.target.closest(".handle");if(!h||busy||pending||locked||!["ArrowUp","ArrowDown"].includes(e.key))return;
+  e.preventDefault();const group=h.dataset.v,id=h.dataset.id;sortTo(group,id,sortIds(group).indexOf(id)+(e.key==="ArrowUp"?-1:1)).catch(report);
+});
+document.addEventListener("focusin",e=>{if(!e.target.closest(".more-wrap"))closeMenu();});
+document.addEventListener("input",e=>{if(editor&&!busy&&!pending){fieldInput(editor,e.target);if(editor.dirty)saveStatus("編集中（未保存）");}});
+document.addEventListener("change",e=>{
+  const n=e.target;
+  if(n.dataset.act)dispatch(n.dataset.act,n.dataset.id,n.dataset.v,n);
+  if(n.id==="restoreFile"&&!pending&&!busy)readFile(n.files[0]).catch(report);
+  if(n.id==="cutoff"){s.cutoff=n.value;s.clean=null;paint();}
+  if(n.name==="period"&&n.closest("#searchform")){$(".date-range").hidden=n.value!=="range";}
+  if(editor&&n.dataset.field==="auto"){paint();if(editor.auto){try{cleanRange(editor.task.range);}catch{return;}regenerate(editor).then(()=>paint()).catch(report);}}
+  if(editor&&n.dataset.field==="due")paint();
+  if(editor&&n.dataset.field&&n.dataset.field.startsWith("range.")&&editor.auto&&!editor.original){
+    try{cleanRange(editor.task.range);}catch{return;}
+    // Keep controls mounted during blur so the user's next click still reaches its target.
+    if(JSON.stringify(cleanRange(editor.task.range))!==editor.rangeStamp){
+      regenerate(editor,true).then(ok=>{if(ok&&editor)refreshSteps();}).catch(report);
+    }
+  }
+});
+function refreshSteps(){
+  const old=main.querySelector("[data-zone=steps]");if(!old)return;
+  const wrapper=document.createElement("div");wrapper.innerHTML=editorView(editor,data.prefs);
+  old.replaceWith(wrapper.querySelector("[data-zone=steps]"));
+}
+document.addEventListener("submit",e=>{if(e.target.id!=="searchform")return;e.preventDefault();const f=Object.fromEntries(new FormData(e.target));
+  if(f.period==="range"&&f.from&&f.until&&f.from>f.until){errorUI(new Error("終了日は開始日以降にしてください。"));return;}
+  if(f.period!=="range"){f.from="";f.until="";}s.filter=f;s.cursors=[null];load().catch(report);
+});
+window.addEventListener("beforeunload",e=>{if(pending||busy||(editor&&editor.dirty)||$("#dialog").dataset.dirty==="yes"){e.preventDefault();e.returnValue="";}});
+function tick(){
+  const day=today();if(day===timerDay)return;timerDay=day;
+  if(!store||busy||pending||locked||$("#dialog").open)return;
+  if(editor){paint();return;}
+  s.clean=null;load().catch(report);
+}
+window.addEventListener("focus",tick);document.addEventListener("visibilitychange",()=>{if(!document.hidden)tick();});setInterval(tick,15000);
+async function boot(){
+  try{store=await openStore(undefined,notice);await load();}
+  catch(e){
+    locked=true;saveStatus("保存できません");
+    const newer=e.name==="VersionError";
+    main.innerHTML=newer?"<h1>新しい版のデータがあります</h1><p>このデータに対応するアプリ版を確認して、同じURLを開き直してください。</p>":"<h1>保存領域を開けません</h1><p>ブラウザの保存設定を確認し、同じURLで再読込してください。</p>";
+    error(newer?"保存済みのデータはそのまま保持しています。":"この環境では保存を開始できませんでした。",btn("reopen","再読込"));
+  }
+}
+boot();
+
